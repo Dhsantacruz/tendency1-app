@@ -1,0 +1,287 @@
+"""
+market.py — lightweight, dependency-light market data + indicator logic.
+
+Deliberately avoids pandas/numpy/yfinance/curl_cffi: those are heavy or
+fragile to compile for Android via buildozer/python-for-android. Everything
+here uses only `requests` (pure HTTP) and the standard library, which builds
+reliably on-device.
+"""
+
+import re
+import math
+import xml.etree.ElementTree as ET
+from datetime import datetime
+
+import requests
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (TendencyApp/1.0)"}
+
+POSITIVE_WORDS = {
+    "surge", "surges", "surged", "rally", "rallies", "rallied", "gain", "gains",
+    "gained", "jump", "jumps", "jumped", "soar", "soars", "soared", "record",
+    "high", "highs", "beat", "beats", "beating", "strong", "stronger",
+    "growth", "profit", "profits", "profitable", "upgrade", "upgraded",
+    "bullish", "optimism", "optimistic", "boost", "boosts", "boosted",
+    "recovery", "recovers", "recovered", "outperform", "outperforms",
+    "positive", "win", "wins", "winning", "breakthrough", "expansion",
+    "raise", "raised", "raises", "buy", "accumulate",
+}
+
+NEGATIVE_WORDS = {
+    "plunge", "plunges", "plunged", "drop", "drops", "dropped", "fall",
+    "falls", "fell", "falling", "crash", "crashes", "crashed", "slump",
+    "slumps", "slumped", "loss", "losses", "losing", "downgrade",
+    "downgraded", "bearish", "pessimism", "pessimistic", "recession",
+    "inflation", "layoff", "layoffs", "cut", "cuts", "cutting", "weak",
+    "weaker", "concern", "concerns", "worry", "worries", "worried",
+    "risk", "risks", "risky", "sell-off", "selloff", "decline", "declines",
+    "declined", "warning", "warns", "warned", "lawsuit", "investigation",
+    "ban", "bans", "banned", "sanction", "sanctions", "default", "bankrupt",
+    "bankruptcy", "volatility", "volatile", "uncertainty", "tariff", "tariffs",
+    "war", "conflict", "crisis",
+}
+
+
+def score_sentiment(text: str) -> int:
+    words = re.findall(r"[a-zA-Z']+", text.lower())
+    pos = sum(1 for w in words if w in POSITIVE_WORDS)
+    neg = sum(1 for w in words if w in NEGATIVE_WORDS)
+    return pos - neg
+
+
+def fetch_price_history(symbol: str, asset_type: str = "stock", range_="6mo", interval="1d"):
+    """Fetch OHLC history directly from Yahoo's public chart endpoint (no yfinance)."""
+    yf_symbol = symbol
+    if asset_type == "crypto" and not symbol.endswith("-USD"):
+        yf_symbol = f"{symbol}-USD"
+
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yf_symbol}"
+    params = {"range": range_, "interval": interval}
+    resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
+    resp.raise_for_status()
+    data = resp.json()
+
+    result = data.get("chart", {}).get("result")
+    if not result:
+        raise ValueError(f"No price data found for '{symbol}'.")
+
+    r = result[0]
+    timestamps = r.get("timestamp", [])
+    closes = r.get("indicators", {}).get("quote", [{}])[0].get("close", [])
+    meta = r.get("meta", {})
+
+    dates = [datetime.utcfromtimestamp(t).strftime("%Y-%m-%d") for t in timestamps]
+    # drop trailing/leading None values that Yahoo sometimes includes
+    cleaned = [(d, c) for d, c in zip(dates, closes) if c is not None]
+    if not cleaned:
+        raise ValueError(f"No usable price data for '{symbol}'.")
+    dates, closes = zip(*cleaned)
+
+    return {
+        "dates": list(dates),
+        "close": list(closes),
+        "display_name": meta.get("longName") or meta.get("shortName") or symbol,
+        "currency": meta.get("currency", "USD"),
+    }
+
+
+def fetch_news(symbol: str):
+    """Pull recent headlines from Yahoo Finance's public RSS feed (stdlib XML parse)."""
+    url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={symbol}&region=US&lang=en-US"
+    headlines = []
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+        for item in root.findall(".//item")[:12]:
+            title = (item.findtext("title") or "").strip()
+            desc = (item.findtext("description") or "").strip()
+            pub = (item.findtext("pubDate") or "").strip()
+            if title:
+                headlines.append({
+                    "title": title,
+                    "published": pub,
+                    "sentiment": score_sentiment(title + " " + desc),
+                })
+    except Exception:
+        pass
+    return headlines
+
+
+# --- Pure-python indicator math (no pandas/numpy) ---------------------------
+
+def sma(values, window):
+    out = [None] * len(values)
+    for i in range(window - 1, len(values)):
+        window_vals = values[i - window + 1:i + 1]
+        out[i] = sum(window_vals) / window
+    return out
+
+
+def ema_series(values, span):
+    out = [None] * len(values)
+    k = 2 / (span + 1)
+    prev = None
+    for i, v in enumerate(values):
+        if prev is None:
+            prev = v
+        else:
+            prev = v * k + prev * (1 - k)
+        out[i] = prev
+    return out
+
+
+def rsi(values, period=14):
+    out = [None] * len(values)
+    if len(values) < period + 1:
+        return out
+    gains, losses = [], []
+    for i in range(1, len(values)):
+        change = values[i] - values[i - 1]
+        gains.append(max(change, 0))
+        losses.append(max(-change, 0))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    out[period] = _rsi_from_avgs(avg_gain, avg_loss)
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+        out[i + 1] = _rsi_from_avgs(avg_gain, avg_loss)
+    return out
+
+
+def _rsi_from_avgs(avg_gain, avg_loss):
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100 - (100 / (1 + rs))
+
+
+def macd(values, fast=12, slow=26, signal=9):
+    ema_fast = ema_series(values, fast)
+    ema_slow = ema_series(values, slow)
+    macd_line = [
+        (a - b) if a is not None and b is not None else None
+        for a, b in zip(ema_fast, ema_slow)
+    ]
+    clean = [v for v in macd_line if v is not None]
+    sig_clean = ema_series(clean, signal)
+    signal_line = [None] * (len(macd_line) - len(sig_clean)) + sig_clean
+    return macd_line, signal_line
+
+
+def last_valid(values):
+    for v in reversed(values):
+        if v is not None and not (isinstance(v, float) and math.isnan(v)):
+            return v
+    return None
+
+
+def compute_indicators(closes):
+    return {
+        "sma20": sma(closes, 20),
+        "sma50": sma(closes, 50),
+        "rsi14": rsi(closes, 14),
+        "macd": macd(closes)[0],
+        "macd_signal": macd(closes)[1],
+    }
+
+
+def build_verdict(closes, indicators, news_items):
+    reasons = []
+    score = 0
+
+    close = last_valid(closes)
+    sma20 = last_valid(indicators["sma20"])
+    sma50 = last_valid(indicators["sma50"])
+    rsi_val = last_valid(indicators["rsi14"])
+    macd_val = last_valid(indicators["macd"])
+    macd_sig = last_valid(indicators["macd_signal"])
+
+    if close is not None and sma20 is not None:
+        if close > sma20:
+            score += 1
+            reasons.append("Price is above its 20-day average, which usually means short-term momentum is up.")
+        else:
+            score -= 1
+            reasons.append("Price is below its 20-day average, which usually means short-term momentum is down.")
+
+    if sma20 is not None and sma50 is not None:
+        if sma20 > sma50:
+            score += 1
+            reasons.append("The shorter-term trend (20-day) is above the longer-term trend (50-day) — a classic 'uptrend' signal.")
+        else:
+            score -= 1
+            reasons.append("The shorter-term trend (20-day) is below the longer-term trend (50-day) — a classic 'downtrend' signal.")
+
+    if rsi_val is not None:
+        if rsi_val >= 70:
+            score -= 1
+            reasons.append(f"RSI is at {rsi_val:.0f} — 'overbought' territory, it may have risen too fast and could cool off.")
+        elif rsi_val <= 30:
+            score += 1
+            reasons.append(f"RSI is at {rsi_val:.0f} — 'oversold' territory, it may have fallen too fast and could bounce back.")
+        else:
+            reasons.append(f"RSI is at {rsi_val:.0f}, a fairly neutral, healthy range.")
+
+    if macd_val is not None and macd_sig is not None:
+        if macd_val > macd_sig:
+            score += 1
+            reasons.append("MACD is above its signal line, another sign momentum currently leans positive.")
+        else:
+            score -= 1
+            reasons.append("MACD is below its signal line, another sign momentum currently leans negative.")
+
+    news_scores = [n["sentiment"] for n in news_items]
+    if news_scores:
+        avg = sum(news_scores) / len(news_scores)
+        if avg > 0.3:
+            score += 1
+            reasons.append("Recent news headlines lean positive in tone.")
+        elif avg < -0.3:
+            score -= 1
+            reasons.append("Recent news headlines lean negative in tone.")
+        else:
+            reasons.append("Recent news headlines are mixed or neutral in tone.")
+    else:
+        reasons.append("Not enough recent news found to gauge sentiment.")
+
+    if score >= 3:
+        headline, kid = "Leaning UP", "Lots of signs point up right now, like a kite catching wind. That doesn't mean it WILL keep going up — just that recent signs lean that way."
+    elif score >= 1:
+        headline, kid = "Slightly UP", "A few more good signs than bad right now, but it's close — like a see-saw tipped just a little."
+    elif score <= -3:
+        headline, kid = "Leaning DOWN", "Lots of signs point down right now, like a ball rolling downhill. That doesn't mean it WILL keep falling — just that recent signs lean that way."
+    elif score <= -1:
+        headline, kid = "Slightly DOWN", "A few more bad signs than good right now, but it's close — like a see-saw tipped just a little the other way."
+    else:
+        headline, kid = "Mixed / Sideways", "The good and bad signs are about equal right now — like a see-saw sitting flat. No clear direction."
+
+    return {
+        "score": score,
+        "headline": headline,
+        "kid_explain": kid,
+        "reasons": reasons,
+        "metrics": {"close": close, "sma20": sma20, "sma50": sma50, "rsi14": rsi_val, "macd": macd_val, "macd_signal": macd_sig},
+    }
+
+
+def analyze(symbol: str, asset_type: str = "stock"):
+    symbol = symbol.strip().upper()
+    price_data = fetch_price_history(symbol, asset_type)
+    closes = price_data["close"]
+    indicators = compute_indicators(closes)
+    news_symbol = symbol  # Yahoo RSS wants base symbol, not the -USD suffix
+    news = fetch_news(news_symbol)
+    verdict = build_verdict(closes, indicators, news)
+
+    return {
+        "symbol": symbol,
+        "display_name": price_data["display_name"],
+        "dates": price_data["dates"],
+        "close": closes,
+        "indicators": indicators,
+        "verdict": verdict,
+        "news": news[:8],
+        "as_of": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
